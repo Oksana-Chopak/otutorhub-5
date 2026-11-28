@@ -54,6 +54,8 @@ const TABLES = [
   "hubs",
   "hub_managers",
   "hub_members",
+  // свій курс школи (28.11) — історія «з якого дня який курс»: без неї минулі місяці перерахувались би
+  "hub_fx_rates",
   "hub_join_invites",
   "hub_leads",
   "tutor_student_pairs",
@@ -97,6 +99,7 @@ const TABLES = [
 /** Свідомо НЕ в бекапі: назва → чому. Нова таблиця мусить стати або в TABLES, або сюди. */
 export const NOT_BACKED_UP: Record<string, string> = {
   ai_calls: "журнал викликів AI, живе 90 днів",
+  fx_rates: "офіційні курси НБУ — дочитуються з банку знову (fx-rates-sync)",
   app_events: "події аналітики продукту — відновні з поведінки, не дані людей",
   paywall_events: "події аналітики пейволу",
   landing_funnel_daily: "добові лічильники лендінгу",

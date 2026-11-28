@@ -17,7 +17,7 @@ const CRON_FUNCTIONS = [
   "payment-reminders", "payout-reminders", "lesson-reminders", "tutor-daily-digest",
   "tutor-evening-summary", "tutor-weekly-digest", "scheduled-notifications", "db-backup",
   "fireflies-auto-join", "archive-old-chats", "process-email-queue",
-  "lifecycle-nudges",
+  "lifecycle-nudges", "fx-rates-sync",
 ];
 
 describe("кожна cron-функція лишає слід у job_runs", () => {

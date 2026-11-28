@@ -97,6 +97,19 @@ async function main() {
   psql(`INSERT INTO platform_admins(user_id) SELECT id FROM auth.users WHERE email='${E.sa}' ON CONFLICT DO NOTHING`);
 
   // ── 1. власниця школи реєструється сама ──
+  // Уроки проходу стають на найближчу повну годину. Якщо до неї лишилось менше, ніж триває
+  // прохід, урок «починається» посеред проходу і чесно стає виплатою до сплати — 28.11 кабінет
+  // репетиторки показав «850 ₴ · 3 уроки» замість «250 ₴ · 1 урок» рівно о 16:00:19, і прохід
+  // упав на правильному застосунку. Чекаємо, поки година мине: далі до наступної — 60 хвилин.
+  {
+    const now = new Date();
+    const leftSec = (60 - now.getMinutes()) * 60 - now.getSeconds();
+    if (leftSec <= 10 * 60) {
+      console.log(`⏳ до повної години ${Math.ceil(leftSec / 60)} хв — чекаю, щоб уроки проходу не почались посеред нього`);
+      await new Promise((r) => setTimeout(r, (leftSec + 5) * 1000));
+    }
+  }
+
   step = "1 реєстрація власниці";
   let s = await session();
   await s.signup("", "Марія", "Школярук", E.owner);

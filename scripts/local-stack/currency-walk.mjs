@@ -36,6 +36,10 @@ const mgr = sql("select email from auth.users where email like 'maria-%@lingua.t
 const tut = sql("select email from auth.users where email like 'iryna-%@lingua.test' order by created_at desc limit 1");
 if (!mgr || !tut) { console.log("❌ немає школи проходів — спершу school-walk.mjs"); process.exit(1); }
 
+// Курсів на початку немає (перша половина проходу перевіряє саме це: без курсу валюти стоять
+// окремо, число не вигадується). Курс зʼявляється в кроці 2в.
+sql("DELETE FROM hub_fx_rates; DELETE FROM fx_rates;");
+
 // 1. Учениця з ціною в євро (якщо її ще немає на цьому стенді)
 if (sql("select count(*) from profiles where last_name = 'Єврова'") === "0") {
   sql(`DO $$
@@ -165,6 +169,54 @@ must((await allBtn.count()) > 0, "«Фінанси»: є період «Все»
 if (await allBtn.count()) { await allBtn.click(); await wait(5000); }
 seen = await m.page.evaluate(() => window.__parity);
 must(seen.length === 0, "«Фінанси», період «Все» зі старим оплаченим уроком: банера «Підсумки розійшлись» немає (було — завжди, щойно школі рік)", seen[0]);
+
+// 2в. КУРС (28.11, рішення власниці «А»: офіційний курс НБУ сам, з правом поставити свій).
+// «Коли школа отримує оплату в євро, а виплати йдуть у гривні, логіка не продумана»: дохід і
+// прибуток школи мають бути одним числом у гривні за курсом на день оплати.
+const moneyParts = (txt) => {
+  const uah = [...txt.matchAll(/(-?[\d\s  ]+(?:[.,]\d+)?)\s?₴/g)].map((mm) => Number(mm[1].replace(/[\s  ]/g, "").replace(",", ".")));
+  const eur = [...txt.matchAll(/€\s?(-?[\d\s  ]+(?:[.,]\d+)?)/g)].map((mm) => Number(mm[1].replace(/[\s  ]/g, "").replace(",", ".")));
+  return { uah: uah.reduce((a, b) => a + b, 0), eur: eur.reduce((a, b) => a + b, 0), hasEur: eur.length > 0 };
+};
+const incomeOf = (txt) => (txt.match(/Надходження ([^В]{1,60})Виплати/) || [null, ""])[1];
+const profitOf = (txt) => (txt.match(/Прибуток ([^У]{1,60})Учні винні/) || [null, ""])[1];
+t = await m.open("/finances");
+const before = moneyParts(incomeOf(t));
+must(before.hasEur && before.eur > 0, "«Фінанси», без курсу: дохід у євро стоїть окремо", incomeOf(t));
+must(/Курсу € ще немає/.test(t), "«Фінанси», без курсу: екран каже, що курсу € ще немає і що його можна поставити", (t.match(/Курсу.{0,90}/) || ["рядка немає"])[0]);
+// офіційний курс: 49 гривень за євро на будь-який день
+sql("INSERT INTO fx_rates (currency, rate_date, rate) VALUES ('EUR', current_date - 500, 49) ON CONFLICT (currency, rate_date) DO UPDATE SET rate = 49");
+t = await m.open("/finances");
+const inc = incomeOf(t), prof = profitOf(t);
+const after = moneyParts(inc);
+const want = Math.round((before.uah + 49 * before.eur) * 100) / 100;
+must(!after.hasEur && Math.abs(after.uah - want) < 0.01, `«Фінанси», з курсом: дохід одним числом у гривні — ${n(want)} ₴ (${n(before.uah)} ₴ + €${before.eur} × 49)`, inc);
+must(prof && !prof.includes("€") && /₴/.test(prof), "«Фінанси», з курсом: прибуток одним числом у гривні, без «€»", prof);
+must(/1 € = 49,00 ₴ · курс НБУ/.test(t), "«Фінанси»: видно курс — «1 € = 49,00 ₴ · курс НБУ на …»", (t.match(/1 € =.{0,60}/) || ["рядка немає"])[0]);
+must(/У доході: €/.test(t) && /за курсом на день оплати/.test(t), "«Фінанси»: видно, скільки в доході євро і скільки це гривень", (t.match(/У доході.{0,80}/) || ["рядка немає"])[0]);
+must(/враховано в ₴ за курсом на день оплати/.test(t) && !/у цю аналітику не входять/.test(t), "«Фінанси»: аналітика рахує уроки в € перерахованими — і каже це словами", (t.match(/Уроки з оплатою.{0,120}/) || ["рядка немає"])[0]);
+x = t.match(/Маржа по репетиторах.{0,200}/);
+const pcts2 = x ? [...x[0].matchAll(/(-?\d[\d.,]*)\s?%/g)].map((p) => Number(p[1].replace(",", "."))) : [];
+must(pcts2.length > 0 && pcts2.every((p) => p >= -100 && p <= 100), "«Фінанси», маржа по репетиторах з уроками в €: у розумних межах", x ? x[0] : "таблиці немає");
+seen = await m.page.evaluate(() => window.__parity);
+must(seen.length === 0, "«Фінанси», з курсом: дохід у гривні на екрані = у базі (звірка мовчить)", seen[0]);
+
+// свій курс школи — з екрана
+await m.page.locator('[data-testid="fx-change-EUR"]').first().click();
+await m.page.locator("#fx-own-rate").fill("52,5");
+await m.page.locator('[data-testid="fx-save"]').click();
+await wait(4000);
+t = (await m.page.locator("body").innerText()).replace(/[\s  ]+/g, " ");
+must(/1 € = 52,50 ₴ · свій курс/.test(t), "«Фінанси»: свій курс збережено з екрана — «1 € = 52,50 ₴ · свій курс»", (t.match(/1 € =.{0,60}/) || ["рядка немає"])[0]);
+must(sql(`select rate::text from hub_fx_rates h join hub_managers hm on hm.hub_id = h.hub_id join auth.users u on u.id = hm.user_id where u.email = '${mgr}' and h.currency = 'EUR'`) === "52.5000", "у базі: свій курс школи — 52,5 з сьогодні");
+const own = moneyParts(incomeOf(t));
+must(!own.hasEur && own.uah >= after.uah, "«Фінанси»: зі своїм курсом дохід перераховано для сьогоднішніх оплат (минулі — за курсом, що був)", incomeOf(t));
+seen = await m.page.evaluate(() => window.__parity);
+must(seen.length === 0, "«Фінанси», свій курс: екран і база рахують однаково (звірка мовчить)", seen[0]);
+
+t = await m.open("/dashboard");
+x = t.match(/ПРИБУТОК ([^ ]{1,14}(?: [^ ]{1,6}){0,5})/i);
+must(x && !x[1].includes("€") && /₴/.test(x[1]), "«Мій день», з курсом: прибуток одним числом у гривні", x ? x[0] : t.slice(0, 200));
 await m.close();
 
 // 3. Репетиторка школи: лише своя виплата у валюті школи, жодного «€» і жодної ціни учня

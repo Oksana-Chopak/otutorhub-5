@@ -44,7 +44,7 @@ const BASELINE: Record<string, number> = {
   // Далі число знову може лише падати.
   "src/pages/DashboardPage.tsx": 33,
   // 05.09: 43→44 — рендер-гейт картки «Нагадування повернули» (незалежний).
-  "src/pages/FinancesPage.tsx": 44,
+  "src/pages/FinancesPage.tsx": 43,
   "src/pages/GroupsPage.tsx": 3,
   "src/pages/MyReferralsPage.tsx": 2,
   "src/pages/MyStudentsPage.tsx": 6,

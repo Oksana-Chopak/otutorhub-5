@@ -12,6 +12,9 @@ import { useTranslation } from "react-i18next";
 import { PageFAB } from "@/components/PageFAB";
 import { supabase } from "@/integrations/supabase/client";
 import { readAllPages } from "@/lib/pagedRead";
+import { useHubFx } from "@/hooks/useHubFx";
+import { paidIncomeInBase, priceInBase, utcDay } from "@/lib/fx";
+import { FxRateSheet } from "@/components/FxRateSheet";
 import { updateLessonDetailsSafe, updateLessonDetailsSafeEach } from "@/lib/lessonDetailsSafe";
 import { insertNotification } from "@/lib/notifications";
 import {
@@ -234,7 +237,7 @@ async function participantsOf(lessonIds: string[], onlyUnpaid = false): Promise<
   const byLesson = new Map<string, any[]>();
   for (let i = 0; i < lessonIds.length; i += 200) {
     let q = (supabase.from("lesson_participants_visible" as any) as any)
-      .select("id, lesson_id, student_id, student_price, student_payment_status, student_paid_at")
+      .select("id, lesson_id, student_id, student_price, student_payment_status, student_paid_at, currency")
       .in("lesson_id", lessonIds.slice(i, i + 200));
     if (onlyUnpaid) q = q.eq("student_payment_status", "unpaid");
     const { data } = await q;
@@ -259,7 +262,7 @@ function TruncatedYearBanner({ n }: { n: { lessons: number; groups: number; tx: 
 }
 
 export default function FinancesPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const haptic = useHaptic();
   const { roles, user } = useAuth();
   const { isIndependent, loading: wsLoading, error: wsError, refresh: refreshWorkspace } = useWorkspaceSettings();
@@ -457,7 +460,7 @@ export default function FinancesPage() {
         const run = (withFee: boolean, withCarried: boolean = false) => {
           const build = () => { let q = supabase
             .from("lessons_visible")
-            .select("id, subject, starts_at, status, student_id, tutor_id, source, duration_minutes, student_price, tutor_payout, student_payment_status, tutor_payout_status, student_paid_at, tutor_paid_at" + (withFee ? ", is_cancellation_fee" : "") + (withCarried ? ", carried_over" : "") as any)
+            .select("id, subject, starts_at, status, student_id, tutor_id, source, duration_minutes, student_price, tutor_payout, student_payment_status, tutor_payout_status, student_paid_at, tutor_paid_at, currency" + (withFee ? ", is_cancellation_fee" : "") + (withCarried ? ", carried_over" : "") as any)
             .not("student_id", "is", null)
             // як у базі (`finances_period_totals`: group_id IS NULL) — урок групи рахується
             // лише рядками учасників, ніколи двічі
@@ -521,7 +524,7 @@ export default function FinancesPage() {
         const run = (withFee: boolean, withCarried: boolean = false) => {
           const build = () => { let q = supabase
             .from("lessons_visible")
-            .select("id, subject, starts_at, status, student_id, tutor_id, source, duration_minutes, student_price, tutor_payout, student_payment_status, tutor_payout_status, student_paid_at, tutor_paid_at" + (withFee ? ", is_cancellation_fee" : "") + (withCarried ? ", carried_over" : "") as any)
+            .select("id, subject, starts_at, status, student_id, tutor_id, source, duration_minutes, student_price, tutor_payout, student_payment_status, tutor_payout_status, student_paid_at, tutor_paid_at, currency" + (withFee ? ", is_cancellation_fee" : "") + (withCarried ? ", carried_over" : "") as any)
             .not("student_id", "is", null)
             .is("group_id", null)
             .lt("starts_at", edge)
@@ -657,6 +660,7 @@ export default function FinancesPage() {
       tutor_paid_at: l.tutor_paid_at ?? null,
       duration_minutes: Number(l.duration_minutes ?? 60),
       kind: "individual" as const,
+      ...(l.currency ? { currency: String(l.currency).toUpperCase() } : {}),
     }));
     // Flatten each group lesson into one row per participant (their own price/payment).
     const groupRows: LessonRow[] = groupRaw.flatMap((l: any) =>
@@ -676,6 +680,7 @@ export default function FinancesPage() {
         kind: "group" as const,
         is_group: true,
         participant_id: p.id as string,
+        ...(p.currency ? { currency: String(p.currency).toUpperCase() } : {}),
       })),
     );
     // Виплата за групове заняття — окремий рядок на урок (лише коли сума задана).
@@ -1013,7 +1018,30 @@ export default function FinancesPage() {
   // маскування за персоною успадковане, а семантика — та сама isBillableLesson.
   // Поки міграція не застосована (RPC відсутня) — масиви; коли є — база, і
   // розбіжність із масивами показується як розбіжність, не ховається.
-  type DbTotals = { paid_income: number; paid_expense: number; markup_income: number; markup_payout: number; billable_count: number; paid_count: number; income_by_currency: Record<string, number> };
+  /* Курс валют школи (28.11) — оголошено тут, бо звірка нижче читає його під час рендера. */
+  // лише менеджер школи: без нього курсу немає (`fx = null`), і все нижче лишається як було
+  const hubFx = useHubFx(isManager);
+  const fx = hubFx.fx;
+  const curOfRow = (l: LessonRow) =>
+    String((l as { currency?: string | null }).currency ?? pairCurrencies[`${l.tutor_id}:${l.student_id}`] ?? PAYOUT_CURRENCY).toUpperCase();
+  /** Рядки у валюті школи: чужа валюта — за курсом на день оплати; без курсу рядок не входить. */
+  const toSchoolCurrency = (list: LessonRow[]) => {
+    const rows: LessonRow[] = [];
+    const converted = new Set<string>();
+    const excluded = new Set<string>();
+    const nowMs = Date.now();
+    for (const l of list) {
+      const c = curOfRow(l);
+      if (c === PAYOUT_CURRENCY) { rows.push(l); continue; }
+      const v = fx ? priceInBase(fx, l, c, nowMs) : null;
+      if (v === null) { excluded.add(c); continue; }
+      converted.add(c);
+      rows.push({ ...l, student_price: v });
+    }
+    return { rows, converted: [...converted], excluded: [...excluded] };
+  };
+
+  type DbTotals = { paid_income: number; paid_expense: number; markup_income: number; markup_payout: number; billable_count: number; paid_count: number; income_by_currency: Record<string, number>; paid_income_base: number | null; fx_missing: number };
   const [dbTotals, setDbTotals] = useState<DbTotals | null>(null);
   /* ЗВІРКА «база ↔ екран» (переписано 28.11, скарга власниці: «⚠️ Підсумки розійшлись»).
      Було: `|база − масив| > 1` рахувалось на КОЖЕН рендер. Два дефекти давали хибну тривогу:
@@ -1025,18 +1053,24 @@ export default function FinancesPage() {
      САМЕ вікно. Якщо уроки змінились, поки база відповідала, — звірки немає (null), а не тривога.
      Справжня розбіжність показує обидва числа — щоб її можна було надіслати одним рядком. */
   type TotalsParity = { ok: boolean; dbIn: number; appIn: number; dbOut: number; appOut: number };
+  type BaseSnap = { total: number; missing: number } | null;
   const [totalsParityInfo, setTotalsParityInfo] = useState<TotalsParity | null>(null);
   // Те саме число, але лише з уроків у вікні екрана: старіші за рік рядки на екрані — це
   // лише борги (дочитані окремо), і в звірку оборотів вони не входять.
   const inWindow = (l: LessonRow) => new Date(l.starts_at).getTime() >= loadedFromMs;
-  const arrTotalsRef = useRef({ income: 0, expense: 0, wIncome: 0, wExpense: 0 });
+  // 28.11: і дохід у валюті школи (курс на день оплати) — тим самим правилом, що в базі.
+  const baseOf = (rows: LessonRow[]): BaseSnap => (fx ? paidIncomeInBase(fx, rows, curOfRow) : null);
+  const arrTotalsRef = useRef<{ income: number; expense: number; wIncome: number; wExpense: number; base: BaseSnap; wBase: BaseSnap }>(
+    { income: 0, expense: 0, wIncome: 0, wExpense: 0, base: null, wBase: null });
   arrTotalsRef.current = {
     income: arrIncome, expense: arrExpense,
     wIncome: paidIncome(periodBillable.filter(inWindow)),
     wExpense: paidExpense(periodBillable.filter(inWindow)) + paidExpense(periodGroupPayouts.filter(inWindow)),
+    base: baseOf(periodBillable), wBase: baseOf(periodBillable.filter(inWindow)),
   };
   const lessonsRef = useRef(lessons);
   lessonsRef.current = lessons;
+  const fxRetryRef = useRef("");
   useEffect(() => {
     if (loading || loadError) return;
     let alive = true;
@@ -1053,6 +1087,9 @@ export default function FinancesPage() {
           billable_count: Number(d.billable_count ?? 0),
           paid_count: Number(d.paid_count ?? 0),
           income_by_currency: (d.income_by_currency as Record<string, number>) ?? {},
+          // 28.11: дохід у валюті школи (курс на день оплати); поля ще немає — SQL не вставлено
+          paid_income_base: (d as { paid_income_base?: number | null }).paid_income_base == null ? null : Number((d as { paid_income_base?: number }).paid_income_base),
+          fx_missing: Number((d as { fx_missing?: number }).fx_missing ?? 0),
         };
       };
       const lessonsAtStart = lessonsRef.current;
@@ -1069,13 +1106,29 @@ export default function FinancesPage() {
       const cmp = sameWindow ? main : windowed;
       const app = sameWindow ? { income: snap.income, expense: snap.expense } : { income: snap.wIncome, expense: snap.wExpense };
       if (!cmp || lessonsRef.current !== lessonsAtStart) { setTotalsParityInfo(null); return; }
-      setTotalsParityInfo({
-        ok: Math.abs(cmp.paid_income - app.income) <= 1 && Math.abs(cmp.paid_expense - app.expense) <= 1,
-        dbIn: cmp.paid_income, appIn: app.income, dbOut: cmp.paid_expense, appOut: app.expense,
-      });
+      const rawOk = Math.abs(cmp.paid_income - app.income) <= 1 && Math.abs(cmp.paid_expense - app.expense) <= 1;
+      // Дохід у валюті школи звіряється, лише коли обидві сторони його порахували повністю.
+      const appBase = sameWindow ? snap.base : snap.wBase;
+      const baseComparable = cmp.paid_income_base !== null && appBase !== null && cmp.fx_missing === 0 && appBase.missing === 0;
+      const baseOk = !baseComparable || Math.abs((cmp.paid_income_base as number) - (appBase as { total: number }).total) <= 1;
+      // Курси на екрані прочитані раніше, ніж число бази: за цей час міг приїхати курс дня або
+      // хтось зі школи поставив свій. Розбіжність ЛИШЕ в перерахованому доході спершу лікується
+      // свіжими курсами (один раз на це читання) — і тільки якщо лишилась, це тривога.
+      const fxKey = `${periodStart}|${tutorFilter}|${loadedFromMs}`;
+      if (rawOk && !baseOk && fxRetryRef.current !== fxKey) {
+        fxRetryRef.current = fxKey;
+        setTotalsParityInfo(null);
+        hubFx.reload();
+        return;
+      }
+      if (baseOk) fxRetryRef.current = "";
+      setTotalsParityInfo(rawOk && !baseOk
+        ? { ok: false, dbIn: cmp.paid_income_base as number, appIn: (appBase as { total: number }).total, dbOut: cmp.paid_expense, appOut: app.expense }
+        : { ok: rawOk, dbIn: cmp.paid_income, appIn: app.income, dbOut: cmp.paid_expense, appOut: app.expense });
     })();
     return () => { alive = false; };
-  }, [loading, loadError, periodStart, tutorFilter, loadedFromMs]);
+    // `fx` у залежностях: курс приходить окремим запитом, а зі зміною свого курсу змінюється й число бази
+  }, [loading, loadError, periodStart, tutorFilter, loadedFromMs, fx]);
 
   const totalIncome = dbTotals ? dbTotals.paid_income : arrIncome;
   const totalExpense = dbTotals ? dbTotals.paid_expense : arrExpense;
@@ -1172,17 +1225,20 @@ export default function FinancesPage() {
      300 ₴ давала «маржа −2042 %» і тижневий прибуток «14 − 300». Такі уроки в цю аналітику не
      входять, і екран каже це словами (`analyticsForeignNote`); їхні гроші стоять у картках
      угорі окремою сумою. */
-  const schoolCurBillable = useMemo(
-    () => billable.filter((l) =>
-      ((l as { currency?: string | null }).currency ?? pairCurrencies[`${l.tutor_id}:${l.student_id}`] ?? PAYOUT_CURRENCY) === PAYOUT_CURRENCY),
-    [billable, pairCurrencies],
-  );
-  const analyticsForeignCurs = useMemo(
-    () => [...new Set(billable
-      .map((l) => (l as { currency?: string | null }).currency ?? pairCurrencies[`${l.tutor_id}:${l.student_id}`] ?? PAYOUT_CURRENCY)
-      .filter((c) => c !== PAYOUT_CURRENCY))],
-    [billable, pairCurrencies],
-  );
+  /* 28.11 (рішення власниці «А»): тепер курс Є — офіційний НБУ або свій курс школи. Урок в іншій
+     валюті входить в аналітику перерахованим у валюту школи за курсом на день оплати
+     (`src/lib/fx.ts`, дзеркало `fx_rate_at`). Без курсу (ще не дочитався) урок, як і раніше, не
+     входить — і екран каже це словами. */
+  const fxSplit = useMemo(() => toSchoolCurrency(billable),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [billable, pairCurrencies, fx]);
+  /** Рядки аналітики — у валюті школи (чужа валюта перерахована за курсом; без курсу — не входить). */
+  const schoolCurBillable = fxSplit.rows;
+  /** Валюти, уроки в яких в аналітику НЕ ввійшли (курсу немає). */
+  const analyticsForeignCurs = fxSplit.excluded;
+  /** Валюти, уроки в яких ввійшли перерахованими. */
+  const analyticsConvertedCurs = fxSplit.converted;
+  const billableHasForeign = analyticsForeignCurs.length + analyticsConvertedCurs.length > 0;
 
   // === Analytics (unchanged) — use full `billable` so trends are stable regardless of period selection. ===
   const hubMarkup = useMemo(() => {
@@ -1192,11 +1248,11 @@ export default function FinancesPage() {
        Тримаємо один зміст: націнка — по всьому завантаженому, як і було.
        Число з бази беремо лише для періоду «весь час», де вони збігаються. */
     // Число з бази складає всі валюти разом — воно годиться лише коли інших валют немає.
-    if (period === "all" && dbTotals && dbTotals.markup_income > 0 && analyticsForeignCurs.length === 0) {
+    if (period === "all" && dbTotals && dbTotals.markup_income > 0 && !billableHasForeign) {
       return ((dbTotals.markup_income - dbTotals.markup_payout) / dbTotals.markup_income) * 100;
     }
     return grossMarkupPct(schoolCurBillable);
-  }, [schoolCurBillable, analyticsForeignCurs, dbTotals, period]);
+  }, [schoolCurBillable, billableHasForeign, dbTotals, period]);
 
   const markupByTutor = useMemo(() => {
     const groups: Record<string, LessonRow[]> = {};
@@ -2302,6 +2358,18 @@ export default function FinancesPage() {
   /* Прибуток школи по валютах: отримане від учнів (у їхніх валютах) мінус виплати (у валюті
      школи). Одним числом його не показати без курсу — «14 € − 300 ₴» не дорівнює «−286 ₴». */
   const profitByCur = profitByCurrency(incomeByCur, totalExpense, PAYOUT_CURRENCY);
+  /* 28.11: дохід школи одним числом у її валюті — коли в доході є інша валюта і курс відомий на
+     КОЖНУ таку оплату (`fx_missing = 0`). Інакше картки лишаються по валютах, як до 28.11. */
+  const fxIncome = fx && dbTotals && dbTotals.paid_income_base !== null && dbTotals.fx_missing === 0
+    && incomeByCur.some(([c]) => c !== PAYOUT_CURRENCY)
+    ? dbTotals.paid_income_base : null;
+  const fxToday = utcDay(new Date())!;
+  const fxRateText = (v: number) => `${v.toLocaleString(i18n.language === "en" ? "en-US" : "uk-UA", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} ${currencySymbol(PAYOUT_CURRENCY)}`;
+  /** «€28 ≈ 1 372 ₴» — частка кожної чужої валюти в доході, за курсом на день оплати. */
+  const fxIncomeParts = fxIncome !== null && fx
+    ? paidIncomeInBase(fx, periodBillable, curOfRow).foreign.map(([c, a, b]) => `${formatPrice(a, c)} ≈ ${formatPrice(b, PAYOUT_CURRENCY)}`).join(" · ")
+    : "";
+  const [fxSheetCur, setFxSheetCur] = useState<string | null>(null);
   const expectedByCur = sumByCurrency(periodExpected, (l) => Number(l.student_price ?? 0), rowCurrency);
 
   // By-student for Cockpit analytics
@@ -3314,6 +3382,13 @@ export default function FinancesPage() {
             {isIndependentTutor ? t("finances.pageSubtitleTutor") : t("finances.pageSubtitleManager")}
           </p>
         </div>
+        <FxRateSheet
+          open={fxSheetCur !== null}
+          onOpenChange={(o) => { if (!o) setFxSheetCur(null); }}
+          currency={fxSheetCur ?? "EUR"}
+          fx={fx}
+          onSaved={(payload) => hubFx.setPayload(payload)}
+        />
         {truncatedYear && <TruncatedYearBanner n={truncatedYear} />}
         {totalsParityText && (
           <p role="status" data-testid="totals-parity-mismatch" className="mb-3 text-[13px] font-semibold text-warning">{totalsParityText}</p>
@@ -3389,7 +3464,7 @@ export default function FinancesPage() {
                 <SummaryStat
                   icon={ArrowDownLeft}
                   label={isIndependentTutor ? t("finances.received") : t("finances.incoming")}
-                  value={fmtCurList(incomeByCur)}
+                  value={fxIncome !== null ? formatPrice(fxIncome, PAYOUT_CURRENCY) : fmtCurList(incomeByCur)}
                   tone="success"
                 />
                 {!isIndependentTutor && (
@@ -3399,8 +3474,8 @@ export default function FinancesPage() {
                   <SummaryStat
                     icon={TrendingUp}
                     label={t("finances.profit")}
-                    value={fmtCurList(profitByCur, PAYOUT_CURRENCY)}
-                    tone={profitByCur.every(([, v]) => v >= 0) ? "success" : "warning"}
+                    value={fxIncome !== null ? formatPrice(fxIncome - totalExpense, PAYOUT_CURRENCY) : fmtCurList(profitByCur, PAYOUT_CURRENCY)}
+                    tone={(fxIncome !== null ? fxIncome - totalExpense >= 0 : profitByCur.every(([, v]) => v >= 0)) ? "success" : "warning"}
                   />
                 )}
                 {/* Аудит 05.09: «Заборгованість 1 850» складала ДВІ протилежні речі
@@ -3440,6 +3515,42 @@ export default function FinancesPage() {
                   />
                 )}
               </div>
+              {/* 28.11: курс валют школи — де в школі платять не у валюті виплат. Одне місце, де видно,
+                  за яким курсом пораховано дохід, і звідки його змінити. */}
+              {fx && fx.currencies.length > 0 && (
+                <div className="mt-2 rounded-xl border border-border bg-card px-3 py-2" data-testid="fx-strip">
+                  {fxIncomeParts && (
+                    <p className="text-[14px] text-foreground" data-testid="fx-income-note">{t("finances.fxIncomeNote", { parts: fxIncomeParts })}</p>
+                  )}
+                  {fx.currencies.map((c) => {
+                    const rate = fx.rateAt(c, fxToday);
+                    const own = fx.isOwnAt(c, fxToday);
+                    const nbuRow = fx.nbuAt(c, fxToday);
+                    return (
+                      <div key={c} className="flex items-center justify-between gap-2">
+                        <p className="min-w-0 text-[14px] text-muted-foreground" data-testid={`fx-line-${c}`}>
+                          {rate === null
+                            ? t("finances.fxLineNone", { cur: currencySymbol(c) })
+                            : own
+                            ? t("finances.fxLineOwn", { cur: currencySymbol(c), rate: fxRateText(rate) })
+                            : t("finances.fxLineNbu", {
+                                cur: currencySymbol(c), rate: fxRateText(rate),
+                                date: new Date(`${nbuRow?.rate_date ?? fxToday}T12:00:00Z`).toLocaleDateString(i18n.language, { day: "numeric", month: "short" }),
+                              })}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setFxSheetCur(c)}
+                          data-testid={`fx-change-${c}`}
+                          className="h-11 shrink-0 rounded-[12px] px-3 text-[14px] font-bold text-primary"
+                        >
+                          {t("finances.fxChange")}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               {/* Аудит 05.09: минулий непозначений урок — не «очікуваний платіж»
                   і ще не борг. Гроші за те, що вже сталося, чекають ОДНОГО тапа. */}
               {pastUnmarkedCount > 0 && (
@@ -3697,6 +3808,14 @@ export default function FinancesPage() {
             </div>
           )}
 
+          {analyticsConvertedCurs.length > 0 && (
+            <p className="mt-4 rounded-xl border border-border bg-card px-4 py-3 text-[14px] text-muted-foreground" data-testid="analytics-converted-note">
+              {t("finances.analyticsConvertedNote", {
+                curs: analyticsConvertedCurs.map((c) => currencySymbol(c)).join(", "),
+                school: currencySymbol(PAYOUT_CURRENCY),
+              })}
+            </p>
+          )}
           {!isIndependentTutor && analyticsForeignCurs.length > 0 && (
             <p className="mt-4 rounded-xl border border-border bg-card px-4 py-3 text-[14px] text-muted-foreground" data-testid="analytics-foreign-note">
               {t("finances.analyticsForeignNote", {
@@ -3758,7 +3877,7 @@ export default function FinancesPage() {
                     `${p.first_name} ${p.last_name}`.trim() || t("common.noName"),
                   ])
                 )}
-                lessons={tutorScoped.filter((l) => rowCurrency(l) === PAYOUT_CURRENCY).map((l) => ({
+                lessons={toSchoolCurrency(tutorScoped).rows.map((l) => ({
                   starts_at: l.starts_at,
                   status: l.status,
                   tutor_id: l.tutor_id,

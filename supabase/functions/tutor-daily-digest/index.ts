@@ -441,7 +441,7 @@ Deno.serve(withJob("tutor-daily-digest", async (req) => {
   const superadmins = new Set<string>((adminRows ?? []).map((r: any) => String(r.user_id)));
   const EXPECTED_DAILY_JOBS = [
     "tutor-daily-digest", "tutor-evening-summary", "payment-reminders", "lesson-reminders",
-    "db-backup", "telegram-poll", "scheduled-notifications", "lifecycle-nudges",
+    "db-backup", "telegram-poll", "fx-rates-sync", "scheduled-notifications", "lifecycle-nudges",
   ];
   let jobHealth: any[] | null = null;
   if (superadmins.size) {

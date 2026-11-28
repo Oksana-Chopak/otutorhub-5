@@ -61,6 +61,8 @@ import { usePullToRefresh } from "@/hooks/usePullToRefresh";
 import { lessonSourceTint } from "@/components/SourceBadge";
 import { EmptyState } from "@/components/EmptyState";
 import { formatPrice, PAYOUT_CURRENCY } from "@/lib/currency";
+import { useHubFx } from "@/hooks/useHubFx";
+import { paidIncomeInBase } from "@/lib/fx";
 import { readAllPages } from "@/lib/pagedRead";
 import { isBillableLesson, isStudentDebtLesson, isPayoutDueLesson, paidIncome, paidExpense, paidProfit, sumByCurrency, countLessonsMissingPrice, moneyReadIsPartial, DASHBOARD_LESSONS_CAP, DASHBOARD_MONEY_CAP, DASHBOARD_OLD_DEBT_CAP } from "@/lib/financials";
 import { syncLessonToGoogleCalendar } from "@/lib/googleCalendarSync";
@@ -611,7 +613,7 @@ export default function DashboardPage() {
         return readAllPages<any>((from, to) => {
           let q = supabase
             .from("lessons_visible")
-            .select("id, tutor_id, student_id, starts_at, status, student_price, tutor_payout, student_payment_status, tutor_payout_status, source, is_cancellation_fee")
+            .select("id, tutor_id, student_id, starts_at, status, student_price, tutor_payout, student_payment_status, tutor_payout_status, source, is_cancellation_fee, student_paid_at, currency")
             .gte("starts_at", mStart.toISOString())
             .lte("starts_at", until);
           if (isManager) q = (q as any).neq("source", "independent");
@@ -1220,13 +1222,17 @@ export default function DashboardPage() {
 
   // Independent tutors can bill in several currencies; their profit (= paid
   // income, no hub payouts) must not add ₴ to €. Dominant currency first.
+  /** Валюта уроку: з бази (те саме правило, що у «Фінансах»), інакше — з ціни пари. */
+  const lessonCurrency = (l: LessonRow) =>
+    String((l as { currency?: string | null }).currency ?? pairCurrency[`${l.tutor_id}:${l.student_id}`] ?? "UAH").toUpperCase();
   const profitByCur = useMemo(
     () =>
       sumByCurrency(
         billableLessons.filter((l) => l.student_payment_status === "paid"),
         (l) => Number(l.student_price ?? 0),
-        (l) => pairCurrency[`${l.tutor_id}:${l.student_id}`] ?? "UAH"
+        (l) => lessonCurrency(l)
       ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [billableLessons, pairCurrency]
   );
   const independentProfitLabel =
@@ -1237,13 +1243,21 @@ export default function DashboardPage() {
      платить 14 € за урок, давала «Прибуток 14 ₴». Отримане в інших валютах тепер стоїть окремо,
      а виплати (вони у валюті школи) віднімаються лише від «своєї» валюти: «7 600 ₴ + 28 €».
      Коли всі учні платять у валюті школи, це те саме число, що й було. */
+  /* 28.11 (рішення власниці «А»): коли курс відомий на кожну оплату в іншій валюті — прибуток
+     одним числом у валюті школи (курс на день оплати, `src/lib/fx.ts`). Курсу немає — як 21.11. */
+  const hubFx = useHubFx(isManager).fx;
   const managerProfitLabel = useMemo(() => {
     const foreign = profitByCur.filter(([c]) => c !== PAYOUT_CURRENCY);
     if (foreign.length === 0) return formatPrice(profit, PAYOUT_CURRENCY);
     const home = profit - foreign.reduce((sum, [, v]) => sum + v, 0);
+    if (hubFx) {
+      const conv = paidIncomeInBase(hubFx, billableLessons.filter((l) => lessonCurrency(l) !== PAYOUT_CURRENCY), lessonCurrency);
+      if (conv.missing === 0) return formatPrice(home + conv.total, PAYOUT_CURRENCY);
+    }
     const parts: Array<[string, number]> = [[PAYOUT_CURRENCY, home], ...foreign];
     return parts.filter(([, v]) => Math.abs(v) > 0.004).map(([c, v]) => formatPrice(v, c)).join(" + ");
-  }, [profitByCur, profit]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profitByCur, profit, hubFx, billableLessons]);
 
   // Real month-over-month growth — no more hardcoded +12%
   const prevMonthProfit = useMemo(() => {

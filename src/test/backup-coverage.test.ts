@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -29,6 +29,17 @@ const excluded = new Set(Array.from(between(fn, "export const NOT_BACKED_UP", "}
 // таблиці живої бази — блок Tables у дзеркалі схеми
 const tables = Array.from(between(types, "    Tables: {", "\n    Views: {").matchAll(/^ {6}([a-z_0-9]+): \{$/gm)).map((m) => m[1]);
 
+/** Колонки таблиці, якої ще немає в дзеркалі схеми, — з `CREATE TABLE` у міграціях (у тому ж вигляді «  col: »). */
+function pendingColumns(t: string): string {
+  const dir = join(root, "supabase/migrations");
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith(".sql")) continue;
+    const m = new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?public\\.${t} \\(([\\s\\S]*?)\\n\\);`).exec(readFileSync(join(dir, f), "utf-8"));
+    if (m) return m[1].split("\n").map((l) => l.trim().split(/\s+/)[0]).filter((c) => /^[a-z_0-9]+$/.test(c)).map((c) => `  ${c}: `).join("\n");
+  }
+  return "";
+}
+
 describe("нічний бекап: кожна таблиця або в бекапі, або свідомо поза ним", () => {
   it("списки читаються", () => {
     expect(backed.size).toBeGreaterThan(50);
@@ -46,8 +57,18 @@ describe("нічний бекап: кожна таблиця або в бека�
   });
 
   it("у бекапі немає назв, яких у базі не існує", () => {
+    /* 28.11: таблиця з міграції, яку власниця ще не вставила, у дзеркалі схеми зʼявиться лише
+       після вставки. Якби її не можна було назвати тут заздалегідь, `main` червонів би рівно
+       в момент, коли Lovable перевипускає `types.ts`. Тому: назва поза дзеркалом дозволена,
+       якщо її створює міграція з репозиторію (бекап таку таблицю до вставки просто пропускає). */
     const known = new Set(tables);
-    expect([...backed].filter((t) => !known.has(t))).toEqual([]);
+    const dir = join(root, "supabase/migrations");
+    const created = new Set<string>();
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".sql")) continue;
+      for (const m of readFileSync(join(dir, f), "utf-8").matchAll(/CREATE TABLE (?:IF NOT EXISTS )?public\.([a-z_0-9]+)/g)) created.add(m[1]);
+    }
+    expect([...backed].filter((t) => !known.has(t) && !created.has(t))).toEqual([]);
   });
 
   it("школа, гроші і згода на розсилки — у бекапі", () => {
@@ -65,7 +86,8 @@ describe("нічний бекап: кожна таблиця або в бека�
     const rowOf = (t: string) => between(between(types, `      ${t}: {\n        Row: {`, "        Insert: {"), "", "\n        }");
     const bad: string[] = [];
     for (const t of backed) {
-      const row = rowOf(t);
+      // таблиця з ще не вставленої міграції: колонки беремо з її CREATE TABLE, а не з дзеркала схеми
+      const row = tables.includes(t) ? rowOf(t) : pendingColumns(t);
       for (const col of keys.get(t) ?? ["id"]) {
         if (!new RegExp(`^\\s+${col}\\??: `, "m").test(row)) bad.push(`${t}.${col}`);
       }

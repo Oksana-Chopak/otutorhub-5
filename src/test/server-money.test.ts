@@ -231,17 +231,20 @@ describe("екрани школи: гроші учня — у валюті па�
     expect(s).toMatch(/const amount = formatPrice\(lesson\.tutor_payout, PAYOUT_CURRENCY, \{ decimals: 0 \}\)/);
   });
 
-  it("аналітика школи порівнює оплату з виплатою лише там, де валюта одна", () => {
-    /* Урок з оплатою 14 € і виплатою 300 ₴ давав «маржа −2042 %» і тижневий прибуток «14 − 300».
-       Без курсу такі уроки з виплатами не порівняти — вони не входять, і екран каже це словами. */
+  it("аналітика школи порівнює оплату з виплатою лише в одній валюті (28.11 — перерахованій за курсом)", () => {
+    /* 21.11: урок з оплатою 14 € і виплатою 300 ₴ давав «маржа −2042 %» — такі уроки з аналітики
+       прибрали. 28.11 (рішення власниці «А»): курс є, тож урок входить перерахованим у валюту школи
+       за курсом на день оплати; без курсу — як і раніше, не входить, і екран каже це словами. */
     const s = read("src/pages/FinancesPage.tsx");
-    expect(s).toMatch(/const schoolCurBillable = useMemo\(/);
+    expect(s).toMatch(/const schoolCurBillable = fxSplit\.rows;/);
+    expect(s, "без курсу рядок в аналітику не входить").toMatch(/if \(v === null\) \{ excluded\.add\(c\); continue; \}/);
     expect(s, "маржа по репетиторах").toMatch(/schoolCurBillable\.forEach\(\(l\) => \{\s*if \(!groups\[l\.tutor_id\]\)/);
     expect(s, "число націнки з бази складає всі валюти — лише коли інших валют немає")
-      .toMatch(/dbTotals\.markup_income > 0 && analyticsForeignCurs\.length === 0/);
-    expect(s, "тижневий графік").toMatch(/tutorScoped\.filter\(\(l\) => rowCurrency\(l\) === PAYOUT_CURRENCY\)/);
+      .toMatch(/dbTotals\.markup_income > 0 && !billableHasForeign/);
+    expect(s, "тижневий графік — ті самі перераховані рядки").toMatch(/lessons=\{toSchoolCurrency\(tutorScoped\)\.rows\.map/);
     expect(s).toMatch(/<ProfitSparkline cur=\{PAYOUT_CURRENCY\}/);
     expect(s, "екран каже словами, чого в аналітиці немає").toMatch(/finances\.analyticsForeignNote/);
+    expect(s, "і що враховано за курсом").toMatch(/finances\.analyticsConvertedNote/);
     for (const loc of ["uk", "en", "sv"]) expect(read(`src/i18n/locales/${loc}.ts`)).toMatch(/analyticsForeignNote: "/);
   });
 

@@ -75,6 +75,8 @@ project_id = "kficbcjqcbhqhjimxfed"
     verify_jwt = false
   [functions.archive-old-chats]
     verify_jwt = false
+  [functions.fx-rates-sync]
+    verify_jwt = false
   [functions.tutor-weekly-digest]
     verify_jwt = false
   [functions.revenuecat-webhook]
